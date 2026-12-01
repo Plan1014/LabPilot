@@ -461,8 +461,56 @@ Claude Code 启动 MCP server 时工作目录是项目根，行为一致。
 |---|---|---|
 | `Astro-Han/karpathy-llm-wiki` | **不是 MCP server**，是一份 skill（SKILL.md + 模板 + `check_evidence.py` 证据校验脚本） | 抄**方法论**：三层结构（raw / wiki / schema）、grounding invariant（承重数字必须能在 raw 里逐字找到）、证据核查脚本的思路 |
 | `flsteven87/llm-wiki-mcp` | 真 MCP server（FastMCP + 4 工具 + 4 个 skill） | 抄**机制**：etag 乐观并发、原子写、路径沙箱、显式 `ToolAnnotations`、`WikiError → ToolError`。但它的 etag 含 `mtime_ns` 会误报冲突，我们改成纯内容 etag |
-| `nashsu/llm_wiki` | Tauri 桌面应用 + Rust 实现 + Node MCP 代理 + 浏览器剪藏扩展 | 抄**三处**：① `llm-wiki.md` 就是 Karpathy 那篇 idea 文件原文，是最好的上位参考；② 路径校验写法（必须 `wiki/` 前缀、`.md` 后缀、拒绝 `..`/点开头段、拒绝反斜杠、字节数上限）；③ `allow_overwrite` 显式开关（§4.4）。**不引入它的实现** —— 依赖桌面应用 |
+| `nashsu/llm_wiki` | Tauri 桌面应用 + Rust 实现（35,428 行）+ React 前端（94,797 行）+ Node MCP 代理（1,621 行）+ 浏览器剪藏扩展 | 抄**三处**：① `llm-wiki.md` 就是 Karpathy 那篇 idea 文件原文，是最好的上位参考；② 路径校验写法（必须 `wiki/` 前缀、`.md` 后缀、拒绝 `..`/点开头段、拒绝反斜杠、字节数上限）；③ `allow_overwrite` 显式开关（§4.4）。**不引入它的实现** —— 见下 |
 
 **我们自己的 server 是这四样东西的合成**：方法论来自 Karpathy/Astro-Han，
 server 机制来自 flsteven87，路径与覆盖语义来自 nashsu，
 领域与约束来自 LabPilot 自己。
+
+### 9.1 为什么不用 nashsu 的实现（改造 vs 自写的评估）
+
+先厘清一个表面相似：**两边都叫 Tauri + Rust，但完全不是一回事。**
+
+| | nashsu/llm_wiki | LabPilot |
+|---|---|---|
+| Rust 代码量 | `src-tauri/` **35,428 行**（41 文件）—— 应用内核 | `frontend/src-tauri/` **46 行** —— 纯壳（起 Python 后端 + webview） |
+| 核心逻辑在哪 | Rust（fs / agent / vectorstore / api_server） | Python（`src/agent/`） |
+
+三个决定性的事实：
+
+1. **它的 MCP server 是纯代理** —— 11 个工具全部转发给桌面应用的本地 HTTP API
+   （`127.0.0.1:19828`）。真正干活的是 `src-tauri/`。
+2. **它没有 headless 入口** —— `main.rs` 就是 `llm_wiki_lib::run()`（起 Tauri app）；
+   API server 在 Tauri 的 setup hook 里启动（`src-tauri/src/lib.rs:606`），
+   `bind_server_with_retry(&app)` 依赖 `AppHandle` 拿 `app_data_dir` 和配置路径。
+   `commands/` 16 个文件里 **11 个依赖 tauri**、117 处 `AppHandle` 渗透 ——
+   要 headless 化得写新 binary 并解耦这一层。
+3. **它的写入约束在那 1600 行 TS 代理里**（`wikiWritePathArg`：必须 `wiki/` 前缀、
+   `.md` 后缀、拒绝 `..`、拒绝点开头段、拒绝反斜杠、字节数上限），
+   **不在 Rust 核心里** —— Rust 那边的 `fs.rs` 用的是 `require_absolute_path`
+   （只要求绝对路径），模型是「桌面应用信任本地用户」。
+
+**结论：我们要抄的是那 1600 行 TS 的约束语义，不是 35,428 行 Rust。**
+而这层语义已经抄进本设计（§4.4 / §4.6）。
+
+**改造 vs 自写**：
+
+| 维度 | 改造 nashsu | 自写（flsteven87 路线） |
+|---|---|---|
+| 首个可用版本 | 数天，且卡在 Rust 编译（Rust 1.88、`pdfium-render`、`lancedb`+`arrow`、`office_oxide`、`anydoc`、`calamine`） | 半天到一天 |
+| 运行时依赖 | Rust 工具链 + Node 20 + Tauri 打包 + **常驻 GUI 进程** | Python + 已装的 `mcp` |
+| 独立启动（§2 目标 7） | ❌ 天生依赖桌面应用 | ✅ `python -m knowledge_server.server --root knowledge` |
+| 与 LabPilot 栈契合 | ❌ 引入 Rust/Node 构建链进纯 Python 实验台 | ✅ 纯 Python |
+| 功能上限 | 高：LanceDB 向量、四信号图谱 + Louvain、review 队列、多模态 PDF、剪藏、去重、页面历史 | 低：5 个工具 + 全文检索 |
+| 长期维护 | fork 活跃项目（v0.6.13），3.5 万行 Rust + 9.5 万行 React 跟上游 | ~300 行，全自己掌控 |
+| 知识库形态 | 受 app 项目管理约束（自带 `.llm-wiki/` 去重队列、页面历史、embedding 缓存） | 一堆 md + git，完全自由 |
+| 向量检索 | LanceDB（Rust 内嵌） | LabPilot **已有 chromadb**（`src/agent/memory/`），Python 侧不缺 |
+
+**判断**：它是**个人知识库产品**（UI、图谱、剪藏、复习队列）；
+我们要的是**实验台的一个原理查询服务**（几十页、纯文本、两个 agent 用）。
+为后者拖进一整套 Tauri + Node + Rust 产品链，是拿产品级方案解决库级问题。
+
+**改选 nashsu 的触发条件**：将来要处理大量 PDF（含多模态图片）、要做向量检索、
+要做知识图谱或 review 工作流 —— 那时它的 `pdfium-render` + LanceDB + 图谱是真值。
+即便那时，更合理的做法仍是**只借鉴摄入/检索思路**（PDF 文本提取装 `pypdf`，
+多模态用 Claude Code 的 Read 工具，检索用已有的 chromadb），而不是 fork 整个桌面应用。
