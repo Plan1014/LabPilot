@@ -38,3 +38,7 @@ RsInstrument>=1.124.0
 # Memory system
 chromadb>=0.5.0
 sentence-transformers>=2.7.0
+
+# 知识库 MCP
+mcp>=2.3.0
+pypdfium2>=4.30

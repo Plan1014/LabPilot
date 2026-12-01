@@ -58,6 +58,12 @@ dependencies = [
     # ===== Memory system =====
     "chromadb>=0.5.0",
     "sentence-transformers>=2.7.0",
+
+    # ===== 知识库 MCP =====
+    # mcp 现在只是 litellm 的传递依赖 —— litellm 一变就 ImportError，必须显式声明。
+    "mcp>=2.3.0",
+    # PDF 文本提取（knowledge_server/pdf_extract.py）。预编译 wheel，无需 C++ 工具链。
+    "pypdfium2>=4.30",
 ]
 
 [project.optional-dependencies]
