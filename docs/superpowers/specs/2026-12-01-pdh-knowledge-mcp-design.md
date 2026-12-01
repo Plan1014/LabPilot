@@ -1,0 +1,468 @@
+# 原理知识 MCP 知识库 —— 设计
+
+日期：2026-12-01
+分支：`feat/knowledge-mcp`
+状态：待批准
+
+---
+
+## 1. 意图与为什么
+
+LabPilot 的 agent 会操作 PDH 锁定系统，但它对「为什么这么做」的了解目前只有两处：
+`skills/pdh-locking/SKILL.md` 里每个操作后面跟着的一两句「为什么」，以及模型自己的训练知识。
+前者是操作注释，后者不可靠（记不清具体公式、记不清某篇论文怎么说的）。
+
+用户问「为什么锁不上」「这个调制频率为什么有上限」「PI 系数应该怎么设」的时候，
+agent 只能拿训练知识硬答 —— 这正是最容易出错的地方。
+
+**Karpathy LLM Wiki** 的思路正好对症：原始资料（论文、源码）放在不可变的 `raw/` 里，
+LLM 在**摄取时**把它们蒸馏成互链的 wiki 页，之后所有回答都从 wiki 里取，
+知识随时间累积而不是每次从零重建。
+
+把它做成 MCP server，有三个理由：
+
+1. **两个 agent 共用同一份知识库** —— LabPilot 自己的 agent（运行时查原理）
+   和 Claude Code（维护知识库、往 raw/ 投论文、跟 agent 一起改）。
+2. **可以独立启动，不依赖 LabPilot** —— 跟 linien 一样的定位：一个独立的东西，
+   谁需要就接谁。它的代码不 import LabPilot 的任何模块。
+3. **不限于 PDH** —— PDH 只是第一个领域。以后相噪分析、别的实验方向，
+   加一个目录就行，服务本身不用改。
+
+---
+
+## 2. 目标 / 非目标 / 反目标
+
+### 目标
+
+1. 一个**通用**的知识库 MCP server（stdio），跟领域无关。
+2. 一个知识库目录结构，支持**多个领域**并列（PDH 是第一个）。
+3. LabPilot 的 agent 通过 MCP 客户端接上，能在对话里查原理。
+4. Claude Code 通过 `.mcp.json` 接上同一份知识库。
+5. 多写者安全：agent 和 Claude Code 同时改同一页不会静默互相覆盖。
+6. 原始素材不可变：`raw/` 里的东西只能创建，不能覆盖、不能删除。
+7. server 自包含：**不 import LabPilot 任何模块**，能单独启动，指向任意 root。
+
+### 非目标（明确不做）
+
+- **不做向量检索 / embedding**。几十页规模，全文子串匹配足够。
+- **不做 Web UI**。这是给 agent 用的。
+- **不做自动 lint 修复**。lint 只报告，不动文件。
+- **不把 skill 的操作内容搬进 wiki**。二者分工见 §4.8。
+- **不改 `.gitignore`**。schema 文件改名躲开它（§4.1）。
+- **不引入桌面应用 / Electron / Tauri / Node 构建链**。
+  `nashsu/llm_wiki` 那套的实现层是 Rust 桌面应用，Node 的 MCP server 只是个代理，
+  桌面应用不跑就什么也干不了 —— 与「MCP 单独启动、不依赖 LabPilot」相悖。
+
+### 反目标（做成了也算失败）
+
+- **wiki 变成 skill 的第二份副本**。wiki 只讲原理，不讲端点契约。
+- **agent 在没有引用的情况下断言原理**。wiki 页里的承重数字（公式系数、频率上限、
+  带宽数值）必须能在 `raw/` 里逐字找到出处。
+- **agent 的错误写入逃出知识库**。所有写操作的约束由 MCP server 自己保证，
+  不依赖 agent 自觉、不依赖判官。
+
+---
+
+## 3. 约束
+
+| 约束 | 来源 | 影响 |
+|---|---|---|
+| agent 的 `write_file`/`edit_file` 只能写 `tmp/` 和 `data/` | authz L1 规则 | 知识库不能靠现有写文件工具维护，得走 MCP 工具 |
+| `knowledge/` 在仓库里属于受保护区（`paths.classify_target` → `repo_readonly`） | `src/agent/paths.py` | bash 改 `knowledge/` 会被 L1 拒 —— 正常，知识库只经 MCP 写 |
+| agent 主循环全同步（`tool.invoke()`） | `src/agent/graph_thinking.py:602` | MCP 客户端必须同步；stdio 传输天然适配 |
+| 工具全部套在 `wrap_tools_with_gate` 后面 | `src/agent/authz/` | 新工具要显式进白名单，否则被 L2 判官/人工裁决拦住 |
+| 判官是 LLM，参数即数据 | `judge_prompt.py` | 知识库写工具不该进判官 —— 判官看不到上下文，只会一律 escalate |
+| `mcp` SDK 2.3.0 已装（**但只是 litellm 的传递依赖**） | `uv.lock:2104` | 要在 `pyproject.toml`/`requirements.txt` 显式声明（§7 Q10） |
+| `mcp` 2.x 里 FastMCP 已改名 `MCPServer` | `.venv` | server 用 `mcp.server.mcpserver.MCPServer` |
+| `mcp` 2.3.0 **没有** `mask_error_details` 开关 | 核实过 | 错误处理改成「自己 catch → 抛 `ToolError`」 |
+| 协议有「年代」之分 | `mcp_types/version.py` | 客户端首个请求必须是**裸 `initialize`**（不带 `_meta` 信封），`protocolVersion` 送 `2025-11-25` |
+| 顶层不能有 `mcp/` 目录 | Python 包名遮蔽 | 会遮蔽已装的 `mcp` SDK |
+| Windows 上 `select` 不能用于管道 | 平台 | 客户端读子进程 stdout 必须用线程 + queue |
+
+---
+
+## 4. 总体架构
+
+```
+knowledge/                        ← 知识库根目录（git 跟踪）
+├── pdh/                          ← 领域 1
+│   ├── SCHEMA.md                 ← 该领域的写作规约（schema 层）
+│   ├── raw/                      ← 不可变原始素材，只创建不覆盖
+│   │   └── <slug>.md
+│   └── wiki/
+│       ├── index.md              ← 自动生成：一行一页
+│       ├── log.md                ← append-only 操作日志
+│       └── pages/
+│           └── <slug>.md         ← 蒸馏后的知识页
+└── phase-noise/                  ← 领域 2（以后加，结构完全一样）
+    └── …
+
+┌────────────────────────────────────────────────────────────────┐
+│  knowledge_server/            ← 独立包，不 import LabPilot 任何东西 │
+│    ├── server.py      MCPServer 组装 + 5 个工具                  │
+│    ├── storage.py     路径沙箱、原子写、etag CAS、自动 index/log  │
+│    └── errors.py      WikiError → ToolError                      │
+│    启动：python -m knowledge_server.server --root knowledge     │
+└────────────────────────────────────────────────────────────────┘
+        ▲ stdio (JSON-RPC, 行分隔)                    ▲ stdio
+        │                                             │
+┌───────┴────────────────────┐          ┌────────────┴──────────────┐
+│ src/agent/mcp_client.py     │          │ Claude Code (.mcp.json)   │
+│  同步 stdio 客户端 + 工具包装 │          │ 同一个 server，同一份知识库 │
+│  （LabPilot 内部，唯一依赖方）│          └───────────────────────────┘
+└────────────┬───────────────┘
+             │
+      ┌──────┴──────┐
+      │ LabPilot agent│
+      └─────────────┘
+```
+
+### 4.1 知识库布局
+
+```
+knowledge/
+└── <domain>/                  ← 一个领域一个目录
+    ├── SCHEMA.md               ← schema 层：页面类型、语言、frontmatter、
+    │                             链接约定、引用格式、什么算「承重数字」
+    ├── raw/                    ← 不可变原始素材（论文文本、源码摘录）
+    │   └── <slug>.md
+    └── wiki/
+        ├── index.md            ← 自动生成
+        ├── log.md              ← append-only
+        └── pages/
+            └── <slug>.md
+```
+
+**为什么 schema 文件叫 `SCHEMA.md` 而不是 `CLAUDE.md`**：
+`.gitignore:32` 有一条裸的 `CLAUDE.md`，匹配**任意层级**同名文件 ——
+`knowledge/pdh/CLAUDE.md` 会进不了版本库（已用 `git check-ignore` 验过）。
+改仓库级 gitignore 策略不合适（根 `CLAUDE.md` 被忽略是 Claude Code 的有意安排），
+所以改名。**不改 `.gitignore`。**
+
+**为什么库内不分子目录**：`wiki/pages/<slug>.md` 平铺，分类靠 frontmatter 的
+`topic` / `type` / `tags` 字段。分目录会引出「slug 到底带不带 topic」这种
+每个工具签名都要跟着定的歧义（builder-check Q2）；平铺之后 slug 就是文件名，
+一个字符串说清楚，检索和引用都简单。
+
+**命名一律 ASCII kebab-case**（目录名、slug、文件名），中文只出现在页面正文里。
+理由：路径要进工具参数、进 git 路径、Windows 下还要面对编码坑；
+ASCII 路径 + 中文正文，检索时用中文关键词照样命中（子串匹配对 CJK 安全）。
+
+`<domain>` 取值：先有 `pdh`；以后加 `phase-noise`、`power-stabilization` 等。
+
+### 4.2 MCP server
+
+位置：**仓库顶层 `knowledge_server/`**（不是 `src/` 下）——
+它不 import LabPilot 的任何模块，是一个可以整体拷走、指向任意 root 的独立件。
+
+```
+knowledge_server/
+├── __init__.py
+├── server.py        # MCPServer 组装 + 5 个工具
+├── storage.py       # 存储层
+└── errors.py        # WikiError → ToolError
+```
+
+**启动**：`python -m knowledge_server.server --root knowledge`
+（`--root` 可重复给多个根目录，每个根下的一级子目录是一个领域）。
+
+技术选型（对着上游 `flsteven87/llm-wiki-mcp` 抄机制，不抄代码）：
+
+- **框架**：`mcp.server.mcpserver.MCPServer`，`transport="stdio"`。
+  已装，不新增包（但要显式声明依赖，§7 Q10）。
+- **独立性**：只用 `mcp` SDK + 标准库。**不 import `src.agent.*`**。
+  这样它跟 linien 一样是「独立启动的什么东西」，谁接谁用。
+- **工具注解**：每个工具显式声明 `ToolAnnotations`
+  （`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`）。
+  MCP 规范里未声明的工具按最危险分类处理，客户端会据此决定要不要弹确认。
+- **错误语义**：可恢复错误（etag 冲突、路径逃逸、slug 非法、raw 重名）
+  自己 catch → 抛 `ToolError` 并带明确信息，让 agent 知道「换个写法重试」。
+  意外异常不捕获细节（SDK 默认会掩盖成通用错误，traceback 留在服务端日志）。
+- **写入原子性**：临时文件 + `fsync` + `rename`。
+- **etag 乐观并发**：`sha256(文件字节)[:16]`，**纯内容，不含 mtime**。
+  改已有页必须带上读到的 etag；对不上就报冲突，让 agent 重读再合并。
+
+> **为什么 etag 不含 mtime_ns**：上游 `flsteven87` 的 etag 是
+> `sha256[:16] + "-" + mtime_ns`。但 `mtime` 会被 `git checkout`、复制、
+> 同步工具、杀软重写改变 —— 内容没变而 etag 变了，会**误报冲突**。
+> 纯内容 etag 更准：内容变了 sha256 就变了；内容没变，覆盖也无损。
+
+> **已知的弱 CAS**：这是「先比对 etag、再写文件」，不是跨进程原子的。
+> 两个写者**同时**通过比对时，后写的会覆盖先写的。加真原子要引入跨进程文件锁
+> 抽象和崩溃释放处理（Windows 上锁随进程退出释放，比 POSIX 简单，但仍是额外一层）。
+> 判断：同一页被两个 agent 同时改的概率很低，而串行情况下的冲突能被检出（99% 的场景）。
+> 写进文档的已知局限，不假装它是原子的。
+
+### 4.3 工具清单
+
+| 工具 | 参数 | 返回 | 说明 |
+|---|---|---|---|
+| `wiki_search` | `domain: str = ""`, `query: str`, `limit: int = 10` | `{domain, hits: [{slug, title, topic, score, snippets}]}` | 全文检索该领域的 `wiki/pages/`。**query 传空串 = 列出全部页**（这样不用另设 inventory 工具）。大小写不敏感子串匹配，命中标题加权 |
+| `wiki_read` | `domain: str = ""`, `slug: str` | `{domain, slug, title, topic, type, body, frontmatter, etag, links_out, links_in}` | 读一页全文。etag 用于后续写入 |
+| `wiki_write_page` | `domain: str = ""`, `slug: str`, `body: str`, `etag: str \| None = None`, `allow_overwrite: bool = False` | `{domain, slug, etag}` | 创建或更新一页。**改已有页**：带对 `etag` → 写；带错 etag → 冲突；两个都不给 → 拒绝；显式 `allow_overwrite=True` → 强制覆盖（并在 log 里留一条「强制覆盖」） |
+| `wiki_ingest_raw` | `domain: str = ""`, `slug: str`, `content: str`, `source: str \| None = None`, `published: str \| None = None` | `{domain, path}` | 把一份原始素材写进 `raw/`。**只允许创建**：同名文件已存在 → 报错。raw 不可变 |
+| `wiki_log_append` | `domain: str = ""`, `operation: str`, `title: str`, `extra_lines: list[str] \| None = None` | `{domain, entry}` | 往 `wiki/log.md` 追加一条**语义**记录（这次会话查了什么、发现了什么矛盾） |
+
+`domain` 省略时的规则：**只有一个领域就用它；有多个领域而没指定 → 报错并列出可选项**。
+
+**为什么没有 `wiki_inventory`**：上游有，但它返回整张图；页数少，
+`wiki_search("")` 一次就能列出全部页 + 摘要，少一个工具就少一次 LLM 选错的可能。
+
+**为什么没有「修改片段」**：整页覆盖 + etag 校验比片段替换更难用错。
+典型流程是：读 → 合并 → 带 etag 整页写回。
+
+### 4.4 `body` 是什么、frontmatter 谁生成
+
+**`body` = 完整 markdown 文件内容（含 frontmatter 块），server 原样存**。
+server 只解析 frontmatter（为了返回 `title`/`topic`/`links`），**不生成、不校验**。
+
+照抄上游的做法（`llm-wiki-mcp` 的 `wiki_write_page` 描述里明说
+"Stored verbatim — the server does NOT validate frontmatter shape, page type, or category"）。
+「必填哪些字段」是**schema 层的事**，写在每个领域的 `SCHEMA.md` 里，由模型自觉遵守，
+server 不越权替它定标准。
+
+`title` 从 frontmatter 取；frontmatter 里没有 `title` → 退回用 slug 当标题，
+不硬失败。
+
+**保留名**：`index`、`log` 不能作为 slug —— 这两个文件由 server 维护，
+模型不许直接改（否则能绕过 index 自动重建和 log 追加）。
+
+**为什么 `allow_overwrite` 这个显式开关**：纯 etag CAS 对 LLM 来说反而难用 ——
+agent 得记得先读一遍拿到 etag，忘了就写不进去。`nashsu/llm_wiki` 的做法是
+`allow_overwrite`（默认 false，要覆盖必须显式说 true）。两种机制叠加：
+带对 etag → 正常写；两个都不给 → 拒绝；显式 `allow_overwrite=True` → 强制覆盖并留痕。
+**意图要显式，冲突要能检出** —— 两个都要。
+
+### 4.5 index.md 和 log.md 由谁维护
+
+**两个都由 server 维护，模型不碰。**
+
+- **`index.md`**：`wiki_write_page` 成功后，server **重新扫描整个 `pages/` 目录重建**
+  index（一行一页：slug + title + updated）。
+  用「全量重建」而不是「增量改」，是因为增量改在并发下会互相覆盖条目；
+  全量重建虽然可能被并发写覆盖，但**下一次写就会把它重建回来** —— 最终一致，且没有额外的锁。
+- **`log.md`**：`wiki_write_page` / `wiki_ingest_raw` 成功后，server **自动追加**一条记录。
+  追加用 `O_APPEND` 单次 `write()`（Windows/POSIX 上小写入都不交错字节）。
+  `wiki_log_append` 工具保留给模型记语义事件（查了什么、发现了什么矛盾）——
+  工具记录和自动记录在同一个文件里，用不同的 `operation` 名区分。
+
+> **为什么不靠 authz 审计台账**：现有 `audit.log_verdict` 只记 tool 名和 decision，
+> **不记 tool_input**（`src/agent/authz/audit.py:51`），查不到「写的是哪一页」；
+> 而且 `.labpilot/` 是 gitignore 的，用户看不见。`wiki/log.md` 是 git 跟踪的、
+> 每次写都自动落一行 —— 这才满足「用户可见的留痕」。
+> 顺带：知识库写工具**不进判官也不进规则层**（§4.6），本来就不会经过 authz 审计。
+
+### 4.6 authz：进白名单，不进判官
+
+**决定（用户拍板）：知识库工具放进 L0 白名单，确定性放行，不进判官、不转人工。**
+
+改法（`src/agent/authz/rules.py`）：
+
+```
+MCP_KNOWLEDGE_TOOLS = frozenset({"wiki_search", "wiki_read",
+                                  "wiki_write_page", "wiki_ingest_raw",
+                                  "wiki_log_append"})
+```
+
+- `is_l0_whitelisted()` 加一条分支 → `(True, "mcp_knowledge_tool")`。
+- 规则名加进 `MANUAL_EXEMPT_RULES` → **手动模式下也放行**。
+- L1 命中优先于 L0，但这几个工具名不在 `FIXED_PATH_WRITE_TOOLS` 里，
+  也不是 `bash` → L1 不会命中。
+- 结果：`authorize()` 在 L0 就返回 allow，**判官根本不会被调用**。
+  两条执行路径（REPL 的 `graph_thinking.authorize_node`、
+  server 模式的 `wrap_tools_with_gate`）都走同一个 `authorize()`，一处改动两边生效。
+
+**关于手动模式**：`manual` 的原意是「命令与写操作由用户裁决」。
+把知识库写工具也放进去，等于该模式下看不到知识库的每一次写入。
+判断：知识库写操作不碰实验数据、不碰仪器、不碰仓库源码，
+它的约束是**结构性的**（path 沙箱 + slug 校验 + etag CAS + raw 只写一次），
+不是靠人盯着的。而且用户明确要求「agent 错误的写入和操作通过 mcp 自身来约束」。
+→ 加进 `MANUAL_EXEMPT_RULES`。这一条如果用户觉得不妥，改回来只是一行。
+
+**约束由 MCP 自身保证**（server 侧，不依赖 agent 自觉、不依赖判官）：
+
+| 约束 | 实现 |
+|---|---|
+| 写不进知识库以外 | slug 正则 + `resolve_under_root`（解符号链接后仍在 root 内）→ 拒绝 `../`、绝对路径、符号链接逃逸。路径校验的写法抄 `nashsu/llm_wiki` 的 `wikiWritePathArg`：只认正斜杠、拒绝 `..` 和点开头的段、字节数上限 |
+| 不能改 index / log | 保留名拒绝 |
+| 不能覆盖原始素材 | `wiki_ingest_raw` 同名即报错；`raw/` 没有覆盖接口 |
+| 不能静默覆盖已有页 | etag CAS：不带 etag 改已存在的页 → 冲突 |
+| 不能写出畸形文件 | slug 格式校验（`^[a-z0-9]+(-[a-z0-9]+)*$`，2–64 字符） |
+| 不能把内容写到别的领域 | domain 参数必须命中已存在的领域目录 |
+
+### 4.7 客户端（LabPilot 侧）
+
+新文件 `src/agent/mcp_client.py`，一个**同步 stdio JSON-RPC 客户端**：
+
+- **工具名和参数 schema 在客户端侧硬编码**（不从 `tools/list` 动态注册）。
+  理由：`src/agent/tools.py` 被 REPL、server 模式、记忆子 agent、判官 prompt
+  以及全部测试文件 import —— import 期起子进程会破测试隔离。
+  第一次调用时才握手，`tools/list` 作为运行时自检（不匹配就在返回串里提醒）。
+- 懒启动子进程：`[sys.executable, "-m", "knowledge_server.server", "--root", <绝对路径>]`
+  + `cwd=WORKDIR`（`src` 没被安装为包，`python -m` 要在仓库根跑）。
+- 握手：`initialize`（**裸的，不带 `_meta` 信封**，`protocolVersion` 送 `2025-11-25`）
+  → `notifications/initialized` → `tools/list`。
+- 调用：写一行 JSON-RPC 请求 → 从 stdout 读一行响应。
+  跳过没有 `id` 的消息（服务端通知）。
+- **Windows 注意**：`select()` 不能用于管道。必须起一个 daemon 线程专门读 stdout，
+  行进 `queue.Queue`；调用侧 `queue.get(timeout=...)`。
+
+**为什么手写客户端而不用 `mcp` SDK 的 client**：
+SDK 的 client 是 async 的，LabPilot 的 agent 主循环是全同步的
+（`graph_thinking.py:460` 的 `llm_with_tools.invoke` 和 `:602` 的 `tool.invoke`）。
+接 async 客户端要么把整条 agent 链改成 async（动得多），
+要么在另一个线程里跑 event loop 再桥接回来（多一层 anyio 任务组，容易出怪问题）。
+stdio 的 JSON-RPC 本来就是「写一行读一行」，同步客户端反而最直白 —— 约 150 行。
+
+**进程状态机**：`未启动 → 握手中 → 就绪 → 死亡`。
+
+- 单次调用超时 **30 秒**（与判官超时一致，不至于把整个 agent 轮次拖死）。
+- 超时 / server 崩了 → **本次调用**返回可读错误串；
+  **下次调用自动重启子进程**（懒重建），一个会话里不会因为一次崩溃就永久失联。
+- `atexit` 注册清理：`terminate()` → 3 秒后还没死就 `kill()`。
+  Windows 上不留孤儿进程（仓库里已经因为孤儿进程踩过坑，见 `tools.py:886`）。
+
+**失败语义**：server 起不来 / 超时 / 协议错 → 工具返回一句可读的中文错误，
+不抛异常（跟现有 `bash` / `read_file` 工具的风格一致）。
+知识库挂了不该让整个实验台挂掉 —— agent 会如实告诉用户「知识库不可用」。
+
+### 4.8 消费方：Claude Code
+
+仓库根目录 `.mcp.json`：
+
+```json
+{
+  "mcpServers": {
+    "knowledge": {
+      "command": "${CLAUDE_PROJECT_DIR}/.venv/Scripts/python.exe",
+      "args": ["-m", "knowledge_server.server", "--root", "knowledge"]
+    }
+  }
+}
+```
+
+`--root` 传相对路径时，server 以**进程工作目录**为基准解析；
+Claude Code 启动 MCP server 时工作目录是项目根，行为一致。
+（server 内部会把 root 解析成绝对路径再落盘，避免歧义。）
+
+### 4.9 与 `skills/pdh-locking/SKILL.md` 的分工
+
+| | skill | wiki |
+|---|---|---|
+| 权威范围 | **操作**：端点、字段、失败语义、工作流 | **原理**：物理机制、公式、文献依据 |
+| 例子 | 「`/lock/manual` 返回 200 但 `status` 可能是 `error`」 | 「为什么 PDH 要用相位调制而不是强度调制」 |
+| 变化频率 | 跟着 linien-gui 的代码变 | 跟着论文和实验认知变 |
+
+- **冲突时的仲裁**：操作契约以 skill 为准（它对着真实服务核过）；
+  物理规律以 wiki 为准。wiki 不得改写端点契约，skill 不得改写物理结论。
+- **不迁移**：skill 里现有的「为什么」注释**保留原样**，不抽进 wiki
+  （这是此前明确决定过的）。wiki 从论文和源码独立长出来。
+- **skill 里的指针这一条放到第二阶段**：
+  第一阶段结束时库里是空的 —— 现在就把 agent 指向一个空库，
+  只会让它更频繁地说「知识库里没有」。等有了第一批页面再加。
+
+---
+
+## 5. 关键决策速查
+
+| 决策 | 选择 | 理由 |
+|---|---|---|
+| 知识库位置 | 仓库内 `knowledge/`，进版本库 | 要 diff、要回滚、要能 review |
+| 领域组织 | 一个领域一个目录，服务通用 | PDH 只是第一个，以后加目录即可 |
+| 库内结构 | 平铺 + frontmatter 分类 | 避免 slug/topic 歧义，工具签名干净 |
+| schema 文件名 | `SCHEMA.md` | `.gitignore` 有裸 `CLAUDE.md`，改名比改 gitignore 干净 |
+| server 位置 | 仓库顶层 `knowledge_server/`，自包含 | 不 import LabPilot，可整体拷走，指向任意 root |
+| 传输 | stdio | Claude Code 配置最简单；同步天然适配 agent 主循环；不起端口 |
+| 客户端 | 手写同步 stdio 客户端 | agent 主循环是同步的；async 桥接风险大于收益 |
+| 工具名 | `wiki_*`（领域无关） | 一个工具集服务所有领域，靠 `domain` 参数区分 |
+| 工具注册 | 客户端侧硬编码 schema | import 期起子进程会破测试隔离 |
+| 检索 | 全文子串匹配 + 标题加权 | 几十页规模够用；不引入向量依赖 |
+| 写并发 | 纯内容 etag 的乐观并发 | mtime 会造成误报冲突；纯内容更准 |
+| index / log | server 自动维护 | 模型不碰，就不会忘；全量重建 index 最终一致 |
+| 闸门 | L0 白名单确定性放行（auto + manual） | 用户拍板；判官对这类工具没有额外判断力 |
+| 写约束 | 全部由 server 侧保证 | 沙箱 + slug 校验 + CAS + raw 只写一次 |
+| 依赖声明 | 显式声明 `mcp>=2.3.0` | 现在只是 litellm 的传递依赖，litellm 一变就 ImportError |
+
+---
+
+## 6. 验证计划
+
+### 第一阶段：空库建起来（本次实现范围）
+
+1. **server 单元测试**：搜索命中/不命中；读的 etag 稳定性（同样内容 → 同样 etag）；
+   写已存在页不带 etag → 冲突；带对 etag → 成功；带错 etag → 冲突；
+   ingest 同名 → 拒绝；slug 非法 → 拒绝；`../` 逃逸 → 拒绝；
+   保留名 `index`/`log` → 拒绝；未知 domain → 拒绝。
+2. **index / log 自动维护**：写一页后 index 里有它；再写一页 index 里有两页；
+   log.md 里有自动追加的记录。
+3. **客户端测试**：起真 server，5 个工具都能调通；**server 不回话 → 工具在 30s 内
+   返回错误串，不挂死**（Windows 重点）；**server 崩了 → 下次调用自动重启**。
+4. **闸门测试**：5 个知识库工具在 auto 模式下 L0 放行、**判官不被调用**；
+   manual 模式下也放行。
+5. **布局契约测试**：`knowledge/pdh/{SCHEMA.md,wiki/index.md,wiki/log.md}` 存在且格式正确。
+6. **独立性测试**：`knowledge_server` 不 import 任何 `src.*`（可以用 AST 或
+   `sys.modules` 检查断言）。
+7. **端到端**：REPL 里问一个原理问题，agent 调 `wiki_search`（此时库里没东西，
+   agent 应如实说「知识库里没有相关内容」而不是编）。
+
+### 第二阶段：灌内容（另开一次工作）
+
+初始内容来源（用户指定）：**linien 源码** + **一篇 PDF 论文**
+（`C:\Users\uestc\Downloads\超稳激光系统稳频环路研究_冀文超.pdf`，16.6 MB）。
+
+- linien 源码：`/c/Project/linien_nlol_private`（`linien-gui/`、`linien-server/`、
+  `docs/`、`Guide_chinese.md`）里的 PDH 相关实现与注释，摘录成 `raw/*.md`。
+- PDF：仓库里**没装任何 PDF 解析库**（`pypdf` / `pymupdf` / `pdfplumber` 都没有；
+  `skills/paper_reader` 只是文档里假设有）。两条路：(a) 装 `pypdf`；
+  (b) 用 Claude Code 的 Read 工具直接读 PDF（支持），再把提取结果写成 raw。
+  这条第二阶段再定。
+- 蒸馏成 wiki 页后做一遍**证据核查**：页面里的承重数字（公式系数、频率上限、带宽）
+  必须能在它链接的 raw 文件里逐字找到 —— 借 `Astro-Han` 的 `check_evidence.py` 思路。
+- 第二阶段末尾再在 `skills/pdh-locking/SKILL.md` 里加「原理问题查知识库」的指针。
+
+---
+
+## 7. 实施顺序
+
+1. `knowledge/pdh/` 骨架 + `SCHEMA.md` + `wiki/index.md` + `wiki/log.md`
+2. `knowledge_server/` —— storage → errors → server（5 个工具）
+3. `src/agent/mcp_client.py` —— 同步 stdio 客户端 + 5 个工具包装
+4. authz 白名单接入（`rules.py` 两处）
+5. `.mcp.json`（Claude Code 侧）
+6. `pyproject.toml` / `requirements.txt` 显式声明 `mcp>=2.3.0`
+7. 测试 + 端到端验证
+8. （第二阶段）灌内容 + skill 指针
+
+---
+
+## 8. 留给实现者的
+
+- 顶层不要出现 `mcp/` 目录（遮蔽 SDK）。
+- `knowledge/` 里不要放任何叫 `CLAUDE.md` 的文件。
+- `knowledge/` **不要**加进 `paths.PROTECTED_DIRS`（`src/agent/authz/protect.py:106`）——
+  快照兜底会在每次 bash 之后把保护区还原，MCP 写的知识库页会被连坐回滚。保持现状。
+- `mcp` 2.3.0 没有 `mask_error_details`；错误处理自己 catch → 抛 `ToolError`。
+- 客户端 `initialize` 必须**裸**（不带 `params._meta` 信封），`protocolVersion` 送 `2025-11-25`；
+  第一个请求决定协议年代，带了信封会走 modern 分支然后被拒。
+- MCP stdio 消息是**行分隔 JSON**（不是 LSP 那种 `Content-Length` 头）。
+- Windows 子进程管道：`text=True, encoding="utf-8", newline="\n"`，`bufsize=1`。
+- 子进程 `cwd=WORKDIR`（`src` 未被安装为包，`python -m` 要在仓库根跑）。
+- 工具错误串统一以 `Error: ` / `错误: ` 开头，好让 `tools.py:737` 的
+  `is_failure_result` 认得出失败。
+- 现有测试全绿是基线（444 passed）。
+
+---
+
+## 9. 参照实现对照
+
+三个上游都看了，取舍如下：
+
+| 项目 | 形态 | 取舍 |
+|---|---|---|
+| `Astro-Han/karpathy-llm-wiki` | **不是 MCP server**，是一份 skill（SKILL.md + 模板 + `check_evidence.py` 证据校验脚本） | 抄**方法论**：三层结构（raw / wiki / schema）、grounding invariant（承重数字必须能在 raw 里逐字找到）、证据核查脚本的思路 |
+| `flsteven87/llm-wiki-mcp` | 真 MCP server（FastMCP + 4 工具 + 4 个 skill） | 抄**机制**：etag 乐观并发、原子写、路径沙箱、显式 `ToolAnnotations`、`WikiError → ToolError`。但它的 etag 含 `mtime_ns` 会误报冲突，我们改成纯内容 etag |
+| `nashsu/llm_wiki` | Tauri 桌面应用 + Rust 实现 + Node MCP 代理 + 浏览器剪藏扩展 | 抄**三处**：① `llm-wiki.md` 就是 Karpathy 那篇 idea 文件原文，是最好的上位参考；② 路径校验写法（必须 `wiki/` 前缀、`.md` 后缀、拒绝 `..`/点开头段、拒绝反斜杠、字节数上限）；③ `allow_overwrite` 显式开关（§4.4）。**不引入它的实现** —— 依赖桌面应用 |
+
+**我们自己的 server 是这四样东西的合成**：方法论来自 Karpathy/Astro-Han，
+server 机制来自 flsteven87，路径与覆盖语义来自 nashsu，
+领域与约束来自 LabPilot 自己。
