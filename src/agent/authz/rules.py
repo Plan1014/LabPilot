@@ -39,6 +39,13 @@ FIXED_PATH_WRITE_TOOLS: frozenset[str] = frozenset({
     "replace_core_block",
 })
 
+# 知识库 MCP 工具（L0 放行）：读写约束全在 knowledge_server/storage.py 里，
+# 是结构性的，不是靠人盯着的 —— 所以不过判官、不过人工裁决。
+MCP_KNOWLEDGE_TOOLS: frozenset[str] = frozenset({
+    "wiki_search", "wiki_read", "wiki_write_page",
+    "wiki_ingest_raw", "wiki_ingest_pdf", "wiki_log_append",
+})
+
 # 手动模式下仍然免审批的规则 —— 只看不改的那部分，外加写死路径的记忆写入。
 #
 # 手动模式（manual）的意思是「命令与写操作由用户裁决」，不是「每个工具调用
@@ -50,6 +57,7 @@ MANUAL_EXEMPT_RULES: frozenset[str] = frozenset({
     "read_only_tool",
     "read_only_bash",
     "fixed_path_memory_tool",
+    "mcp_knowledge_tool",
 })
 
 # URL 前缀白名单只认回环地址 —— skills 里的 curl 指向本机的仪器服务
@@ -91,6 +99,9 @@ def is_l0_whitelisted(tool_name: str, tool_input: dict) -> tuple[bool, str | Non
 
     if tool_name in FIXED_PATH_WRITE_TOOLS:
         return True, "fixed_path_memory_tool"
+
+    if tool_name in MCP_KNOWLEDGE_TOOLS:
+        return True, "mcp_knowledge_tool"
 
     if tool_name in ("write_file", "edit_file"):
         path = tool_input.get("path") or ""
