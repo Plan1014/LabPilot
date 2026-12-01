@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from src.agent import paths
 from src.agent.config import WORKDIR, SKILLS_DIR
+from src.agent.mcp_client import KNOWLEDGE_TOOLS
 from src.agent.memory.core import CoreMemoryManager
 
 
@@ -1436,6 +1437,8 @@ TOOLS: List[Callable] = [
     append_core_block,
     replace_core_block,
     search_core_blocks,
+    # 知识库 MCP 工具（6 个，走 stdio 子进程）
+    *KNOWLEDGE_TOOLS,
     ask_user,
 ]
 
