@@ -1,5 +1,7 @@
 """storage 写侧：CAS、raw 只写一次、index 重建、log 追加、原子写。"""
 
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 
 from knowledge_server.errors import WikiError
@@ -143,3 +145,91 @@ def test_atomic_write_leaves_no_temp_files(store):
     st.write_page(domain="pdh", slug="p1", body=PAGE)
     leftovers = [p.name for p in (dom / "wiki" / "pages").iterdir() if ".tmp" in p.name]
     assert leftovers == []
+
+
+# --- 并发（MCP SDK 对 tools/call 是并发分发的）---
+
+
+def _concurrent(store, fn, n=6):
+    """并发跑 fn(i) → 返回每个线程的结果（异常也当结果收回来）。"""
+    st, _ = store
+
+    def attempt(i):
+        try:
+            return ("ok", fn(st, i))
+        except WikiError as exc:
+            return ("wiki_error", exc)
+        except Exception as exc:          # 裸 OSError 等 —— 不该漏出来
+            return ("raw_error", exc)
+
+    with ThreadPoolExecutor(max_workers=n) as ex:
+        return list(ex.map(attempt, range(n)))
+
+
+def test_concurrent_writes_to_different_slugs_all_succeed(store):
+    """两个线程写不同页：都要成功。
+
+    曾经的 bug：临时文件名只带 pid → 两个线程的 index 重建撞在同一个
+    `.index.md.tmp-<pid>` 上，两次写一起失败。
+    """
+    st, dom = store
+    results = _concurrent(store, lambda s, i: s.write_page(
+        domain="pdh", slug=f"p{i:02d}", body=PAGE))
+    bad = [r for r in results if r[0] != "ok"]
+    assert bad == [], f"并发写不同 slug 竟然失败了：{bad}"
+    for i in range(len(results)):
+        assert (dom / "wiki" / "pages" / f"p{i:02d}.md").is_file()
+
+
+def test_concurrent_writes_to_same_slug_never_leak_raw_oserror(store):
+    """两个线程写同一页：可以都成功（弱 CAS），但失败必须是带原因的 WikiError。"""
+    def attempt(st, i):
+        return st.write_page(domain="pdh", slug="same", body=PAGE + f"版本{i}\n")
+
+    results = _concurrent(store, attempt)
+    for kind, payload in results:
+        assert kind != "raw_error", f"泄漏了裸异常：{payload!r}"
+        if kind == "wiki_error":
+            assert str(payload).strip(), "WikiError 必须带原因"
+
+
+def test_write_failure_is_reported_as_wiki_error_with_reason(store):
+    """写不动了（目标是目录）→ 必须报 WikiError 并说清原因，不能是裸 OSError。
+
+    裸 OSError 会被 server 层漏过去，最后变成 SDK 掩盖后的
+    "Error executing tool <name>" —— 模型看不到原因。
+    """
+    st, dom = store
+    (dom / "wiki" / "pages" / "p1.md").mkdir()      # 目标是目录，写不进去
+    with pytest.raises(WikiError) as exc:
+        st.write_page(domain="pdh", slug="p1", body=PAGE)
+    assert "失败" in str(exc.value)
+
+
+def test_concurrent_ingest_raw_same_slug_has_exactly_one_winner(store):
+    """raw 不可变：并发摄入同一素材，只有一个人成功，文件内容不交叉污染。"""
+    st, dom = store
+
+    def attempt(s, i):
+        return s.ingest_raw(domain="pdh", slug="src1", content=f"原文{i}\n")
+
+    results = _concurrent(store, attempt)
+    oks = [r for r in results if r[0] == "ok"]
+    assert len(oks) == 1, f"应当只有一个人成功，实际 {len(oks)} 个"
+    for kind, payload in results:
+        assert kind != "raw_error", f"泄漏了裸异常：{payload!r}"
+        if kind == "wiki_error":
+            assert "不能覆盖" in str(payload)
+    text = (dom / "raw" / "src1.md").read_text(encoding="utf-8")
+    assert text.count("原文") == 1, "raw 文件被交叉污染了"
+
+
+def test_ingest_pdf_log_records_source_path(store, tmp_path):
+    """摄入的源文件要留在日志里 —— 出了事要查得到（I5 的可追溯性底线）。"""
+    from tests.pdf_fixture import write_minimal_pdf
+    st, dom = store
+    pdf = write_minimal_pdf(tmp_path / "p.pdf", ["Hello Page One"])
+    st.ingest_pdf(domain="pdh", slug="src1", path=str(pdf))
+    log = (dom / "wiki" / "log.md").read_text(encoding="utf-8")
+    assert "Source:" in log
+    assert str(pdf) in log

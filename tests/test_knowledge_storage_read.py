@@ -77,8 +77,37 @@ def test_search_hit_has_snippets(store):
 
 def test_search_respects_limit(store):
     st, _ = store
-    hits = st.search(domain="pdh", query="", limit=1)["hits"]
+    hits = st.search(domain="pdh", query="error", limit=1)["hits"]
     assert len(hits) == 1
+
+
+def test_search_empty_query_lists_every_page_regardless_of_limit(store):
+    """spec §4.3：query 传空串 = 列出全部页。
+
+    limit 只在有检索词时生效 —— 列不全的 inventory 等于没有 inventory：
+    agent 会据此断言「库里就这几页」，然后不再往下查。
+    """
+    st, _ = store
+    hits = st.search(domain="pdh", query="", limit=1)["hits"]
+    assert {h["slug"] for h in hits} == {"error-signal", "pid-tuning"}
+
+
+def test_search_empty_query_is_not_truncated_by_default_limit(tmp_path):
+    """默认 limit=10 也不能把空 query 的清单截断。"""
+    root = tmp_path / "knowledge"
+    dom = _make_domain(root, "pdh")
+    for i in range(12):
+        _write_page(dom, f"p{i:02d}", "---\ntitle: T\n---\n\n正文\n")
+    st = Store([root])
+    hits = st.search(domain="pdh", query="")["hits"]
+    assert len(hits) == 12
+
+
+def test_search_with_non_integer_limit_raises_wiki_error(store):
+    """limit 传错类型要说人话，不能抛裸 ValueError（会被 SDK 掩盖成没原因的失败）。"""
+    st, _ = store
+    with pytest.raises(WikiError):
+        st.search(domain="pdh", query="x", limit="abc")
 
 
 def test_read_returns_body_frontmatter_and_etag(store):

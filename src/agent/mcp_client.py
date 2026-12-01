@@ -25,12 +25,17 @@ from typing import Callable
 
 from langchain_core.tools import tool
 
-from src.agent.config import WORKDIR
+from src.agent.paths import repo_root
 
 PROTOCOL_VERSION = "2025-11-25"
 DEFAULT_TIMEOUT = 30.0
 TOOL_TIMEOUTS = {"wiki_ingest_pdf": 600.0}
-KB_ROOT = WORKDIR / "knowledge"
+
+# 知识库根 —— 锚在**仓库根**，不是进程 cwd。
+# 原来的 `WORKDIR / "knowledge"`（WORKDIR = Path.cwd()）会跟着启动目录漂；
+# Claude Code 侧的 `--root knowledge` 又按 server 进程的 cwd 解析 ——
+# 两边各靠各的 cwd 碰巧一致，换个目录就接上了不同的库。
+KB_ROOT = repo_root() / "knowledge"
 
 
 class McpStdioClient:
@@ -47,6 +52,10 @@ class McpStdioClient:
         self._proc: subprocess.Popen | None = None
         self._queue: queue.Queue = queue.Queue()
         self._next_id = 0
+        # stdio 是一问一答：整个调用（发 + 收）必须串行。
+        # 客户端是模块级单例，两个 websocket 会话可以同时调它 ——
+        # 不加锁就会串包（A 拿到 B 的响应，B 一直等到超时）。
+        self._lock = threading.Lock()
 
     # --- 进程生命周期 ---
 
@@ -100,7 +109,7 @@ class McpStdioClient:
         self._proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
         self._proc.stdin.flush()
 
-    def _recv(self, timeout: float) -> dict:
+    def _recv(self, timeout: float, expect_id: int | None = None) -> dict:
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
@@ -121,6 +130,8 @@ class McpStdioClient:
                 continue
             if not isinstance(msg, dict) or "id" not in msg:   # 服务端通知，跳过
                 continue
+            if expect_id is not None and msg["id"] != expect_id:
+                continue        # 不是这次请求的响应（旧包 / 别人的包）→ 跳过
             return msg
 
     # --- 对外 ---
@@ -128,18 +139,24 @@ class McpStdioClient:
     def call(self, name: str, arguments: dict, timeout: float | None = None) -> str:
         """调用一个工具。成功返回 JSON 文本；失败返回 'Error: ' 开头的可读串。"""
         t = timeout if timeout is not None else TOOL_TIMEOUTS.get(name, self._timeout)
-        try:
-            if self._proc is None or self._proc.poll() is not None:
-                self._start()                       # 首次调用或进程已死 → 重建
-            self._send({"jsonrpc": "2.0", "id": self._id(), "method": "tools/call",
-                        "params": {"name": name, "arguments": arguments}})
-            msg = self._recv(t)
-        except TimeoutError as exc:
-            self._kill()
-            return f"Error: 知识库服务超时（{t}s）：{exc}"
-        except Exception as exc:
-            self._kill()
-            return f"Error: 知识库服务不可用：{exc}"
+        with self._lock:                       # 一问一答：整个调用串行
+            try:
+                if self._proc is None or self._proc.poll() is not None:
+                    self._start()               # 首次调用或进程已死 → 重建
+                rid = self._id()
+                self._send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                            "params": {"name": name, "arguments": arguments}})
+                msg = self._recv(t, expect_id=rid)
+            except TimeoutError as exc:
+                self._kill()
+                return f"Error: 知识库服务超时（{t}s）：{exc}"
+            except Exception as exc:
+                self._kill()
+                return f"Error: 知识库服务不可用：{exc}"
+        if "error" in msg:
+            # 协议层错误（method 未知、年代不匹配、内部错误）—— 没有 result，
+            # 不改写的话会当成「空字符串成功」返回给模型。
+            return f"Error: 知识库服务协议错误：{msg['error']}"
         result = msg.get("result") or {}
         text = self._result_text(result)
         if result.get("isError"):
@@ -195,7 +212,9 @@ def _get_client() -> McpStdioClient:
         if _client is None:
             _client = McpStdioClient(
                 [sys.executable, "-m", "knowledge_server.server", "--root", str(KB_ROOT)],
-                cwd=WORKDIR,
+                # cwd 用仓库根 —— `python -m knowledge_server.server` 要能 import
+                # 到 knowledge_server 包（在仓库根，不在 src/ 里）。
+                cwd=repo_root(),
             )
             atexit.register(_client.close)
         return _client
@@ -208,10 +227,11 @@ def wiki_search(domain: str = "", query: str = "", limit: int = 10) -> str:
     Args:
         domain: 领域名（留空表示唯一领域；多个领域时必须指定）。
         query: 检索词，大小写不敏感的子串匹配；留空表示列出全部页面。
-        limit: 最多返回几页（默认 10）。
+        limit: 有检索词时最多返回几页（默认 10）；query 留空时忽略此参数。
 
     Returns:
-        JSON 文本：{"domain": ..., "hits": [{"slug","title","topic","score","snippets"}]}
+        JSON 文本：{"domain": ..., "total": 命中总页数,
+        "hits": [{"slug","title","topic","score","snippets"}]}
     """
     return _get_client().call("wiki_search", {"domain": domain, "query": query, "limit": limit})
 

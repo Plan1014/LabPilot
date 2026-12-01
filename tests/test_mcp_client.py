@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,55 @@ import pytest
 from src.agent.mcp_client import DEFAULT_TIMEOUT, McpStdioClient
 
 REPO = Path(__file__).resolve().parents[1]
+
+# 假 MCP server：回 initialize / tools/list，tools/call 按脚本化的方式回话。
+# 用来把「协议层的怪情况」复现出来 —— 真的 knowledge_server 不会这么干。
+_FAKE_SERVER = '''
+import json, sys, time
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "serverInfo": {"name": "fake", "version": "0"}}}
+    elif method == "tools/list":
+        out = {"jsonrpc": "2.0", "id": mid, "result": {"tools": []}}
+    elif method == "tools/call":
+        args = msg["params"].get("arguments") or {}
+        mode = args.get("mode")
+        if mode == "protocol-error":
+            out = {"jsonrpc": "2.0", "id": mid, "error": {
+                "code": -32601, "message": "Method not found: tools/call"}}
+        elif mode == "stale-id":
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 9999, "result": {
+                "content": [{"type": "text", "text": "旧响应"}]}}) + "\\n")
+            sys.stdout.flush()
+            out = {"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": "对的响应"}]}}
+        else:
+            # 回声：把参数原样回给调用方，并按 n 倒序延迟 —— 没有按 id 匹配时
+            # 串包是必然的（先回的会被别的线程抢走）。
+            n = args.get("n", 0)
+            time.sleep(0.05 * (5 - n))
+            out = {"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": json.dumps(args, ensure_ascii=False)}]}}
+    else:
+        out = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no such method"}}
+    sys.stdout.write(json.dumps(out) + "\\n")
+    sys.stdout.flush()
+'''
+
+
+def _fake_client(tmp_path, timeout=15.0):
+    script = tmp_path / "fake_mcp_server.py"
+    script.write_text(_FAKE_SERVER, encoding="utf-8")
+    return McpStdioClient([sys.executable, str(script)], cwd=REPO, timeout=timeout)
 
 
 def _server_argv(root: Path) -> list[str]:
@@ -107,3 +157,49 @@ def test_tools_list_contains_knowledge_tools():
 def test_error_string_is_recognized_as_failure():
     from src.agent.tools import is_failure_result
     assert is_failure_result("Error: 知识库服务超时")
+
+
+def test_jsonrpc_protocol_error_becomes_error_prefixed_string(tmp_path):
+    """协议层错误（method not found 等）也必须以 'Error: ' 开头并带原因。
+
+    曾经的结果是空串 —— 模型拿到一个没有原因的空白 tool_result。
+    """
+    client = _fake_client(tmp_path)
+    try:
+        out = client.call("wiki_search", {"mode": "protocol-error"})
+    finally:
+        client.close()
+    assert out.startswith("Error: ")
+    assert "Method not found" in out
+
+
+def test_response_with_wrong_id_is_not_taken_as_ours(tmp_path):
+    """_recv 必须按 id 匹配响应 —— 先到的旧响应不能被当成本次调用的结果。"""
+    client = _fake_client(tmp_path)
+    try:
+        out = client.call("wiki_search", {"mode": "stale-id"})
+    finally:
+        client.close()
+    assert out == "对的响应"
+
+
+def test_concurrent_calls_do_not_cross_talk(tmp_path):
+    """两个会话共用一个 client（模块级单例）→ 并发调用不能串包。
+
+    串包的后果很重：会话 A 拿到会话 B 的知识页内容，B 一直等到超时。
+    """
+    client = _fake_client(tmp_path)
+    try:
+        client.call("wiki_search", {"warmup": True})      # 先把进程拉起来
+        results = {}
+
+        def worker(i):
+            results[i] = client.call("wiki_search", {"n": i})
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(worker, range(4)))
+    finally:
+        client.close()
+    assert len(results) == 4
+    for i, out in results.items():
+        assert json.loads(out)["n"] == i, f"调用 {i} 拿到了别人的响应：{out!r}"

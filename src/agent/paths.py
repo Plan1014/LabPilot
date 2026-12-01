@@ -66,6 +66,28 @@ def _base() -> Path:
         return WORKDIR
 
 
+def repo_root() -> Path:
+    """仓库根目录 —— 从**源码位置**推导，不看进程 cwd。
+
+    知识库（`knowledge/`）与 MCP server（`knowledge_server/`）都住在仓库里。
+    用 cwd 定位它们，换个目录启动 LabPilot 就接上了另一个（可能不存在的）库；
+    Claude Code 侧也各有各的 cwd —— 两侧必须锚在同一个地方。
+
+    认不出仓库（装成了 wheel、源码不在仓库里）→ 退回工作区。
+    """
+    try:
+        here = Path(__file__).resolve()
+    except OSError:
+        return _base()
+    for cand in here.parents:
+        try:
+            if (cand / "knowledge_server" / "server.py").is_file():
+                return cand
+        except OSError:
+            continue
+    return _base()
+
+
 def resolve_in_workdir(raw: str) -> Path | None:
     """把 raw 解析成 WORKDIR 内的绝对路径。
 
