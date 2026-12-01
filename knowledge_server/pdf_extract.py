@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 
 from knowledge_server.errors import WikiError
+from knowledge_server.frontmatter import yaml_scalar
 
 MAX_PDF_BYTES = 200 * 1024 * 1024
 PAGE_MARKER = "[此页无可提取文本]"
@@ -89,14 +90,8 @@ def extract_pages(path: str | Path) -> list[str]:
 
 
 def _yaml_value(value: str) -> str:
-    """frontmatter 值的转义：含换行或冒号就用双引号包起来。"""
-    if value == "":
-        return '""'
-    if "\n" in value or ":" in value or '"' in value:
-        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-        escaped = escaped.replace("\n", "\\n")
-        return f'"{escaped}"'
-    return value
+    """frontmatter 值的转义 —— 与 storage 共用同一份实现。"""
+    return yaml_scalar(value)
 
 
 def build_raw_markdown(

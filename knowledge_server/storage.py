@@ -6,11 +6,15 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
+import os
 import re
 from pathlib import Path
 
 from knowledge_server.errors import WikiError
+from knowledge_server.frontmatter import yaml_scalar
+from knowledge_server.pdf_extract import build_raw_markdown
 
 SLUG_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 RESERVED_SLUGS = frozenset({"index", "log"})
@@ -62,6 +66,24 @@ def _strip_frontmatter(text: str) -> str:
         if lines[i].strip() == "---":
             return "\n".join(lines[i + 1:])
     return text
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """临时文件 + fsync + rename —— 写一半崩了也不会留半个文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 class Store:
@@ -132,6 +154,13 @@ class Store:
             raise WikiError("路径逃逸：目标不在知识库目录内")
         return resolved
 
+    def _raw_path(self, domain: str, slug: str) -> Path:
+        base = self.domain_dir(domain) / "raw" / f"{slug}.md"
+        resolved = base.resolve()
+        if not resolved.is_relative_to(self.domain_dir(domain)):
+            raise WikiError("路径逃逸：目标不在知识库目录内")
+        return resolved
+
     def _etag(self, path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
@@ -149,6 +178,10 @@ class Store:
         """正文是否提到某个 slug（覆盖 markdown 链接与裸提及）。"""
         pattern = rf"(?<![A-Za-z0-9-]){re.escape(slug)}(?![A-Za-z0-9-])"
         return re.search(pattern, body) is not None
+
+    @staticmethod
+    def _today() -> str:
+        return datetime.date.today().isoformat()
 
     # ---------- 读侧 ----------
 
@@ -223,7 +256,10 @@ class Store:
             other.stem
             for other in self._page_files(name)
             if other.stem != slug
-            and self._mentions(_strip_frontmatter(other.read_text(encoding="utf-8", errors="replace")), slug)
+            and self._mentions(
+                _strip_frontmatter(other.read_text(encoding="utf-8", errors="replace")),
+                slug,
+            )
         )
 
         return {
@@ -238,3 +274,179 @@ class Store:
             "links_out": links_out,
             "links_in": links_in,
         }
+
+    # ---------- 写侧 ----------
+
+    def rebuild_index(self, domain: str = "") -> None:
+        """按当前页重建 `wiki/index.md`（一行一页）。"""
+        name = self.resolve_domain(domain)
+        rows = []
+        for path in self._page_files(name):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            fm = parse_frontmatter(text)
+            slug = path.stem
+            title = (fm.get("title") or slug).replace("|", "\\|")
+            topic = (fm.get("topic") or "").replace("|", "\\|")
+            updated = fm.get("updated") or datetime.date.fromtimestamp(
+                path.stat().st_mtime
+            ).isoformat()
+            rows.append(f"| [{slug}](pages/{slug}.md) | {title} | {topic} | {updated} |")
+
+        lines = [
+            f"# 知识库索引（{name}）",
+            "",
+            "<!-- 本文件由 knowledge_server 自动重建，请勿手改。 -->",
+            "",
+            "| 页面 | 标题 | 主题 | 更新时间 |",
+            "|---|---|---|---|",
+        ]
+        lines.extend(rows)
+        _atomic_write(self.domain_dir(name) / "wiki" / "index.md", "\n".join(lines) + "\n")
+
+    def append_log(self, domain: str = "", entry: str = "") -> None:
+        """往 `wiki/log.md` 追加一条记录（O_APPEND 单次写）。"""
+        name = self.resolve_domain(domain)
+        log_path = self.domain_dir(name) / "wiki" / "log.md"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            fd = None
+        if fd is not None:
+            try:
+                os.write(fd, f"# 知识库日志（{name}）\n\n".encode("utf-8"))
+            finally:
+                os.close(fd)
+        fd = os.open(log_path, os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(fd, entry.encode("utf-8"))
+        finally:
+            os.close(fd)
+
+    def write_page(
+        self,
+        domain: str = "",
+        slug: str = "",
+        body: str = "",
+        etag: str | None = None,
+        allow_overwrite: bool = False,
+    ) -> dict:
+        """写一页（新建或 CAS 更新）。返回 `{domain, slug, etag}`。"""
+        name = self.resolve_domain(domain)
+        self._validate_slug(slug)
+        path = self._page_path(name, slug)
+        exists = path.is_file()
+
+        if exists:
+            current = self._etag(path)
+            if etag is None and not allow_overwrite:
+                raise WikiError(
+                    f"页面已存在：{name}/{slug}。要更新请带上 etag（当前 {current}），"
+                    "或显式 allow_overwrite=True"
+                )
+            if etag is not None and etag != current:
+                raise WikiError(
+                    f"etag 冲突：{name}/{slug} 已被别人改过"
+                    f"（当前 etag {current}，你拿到的是 {etag}）。请重新读取后再合并写入"
+                )
+        elif etag is not None:
+            raise WikiError(f"页面不存在，无法校验 etag：{name}/{slug}")
+
+        _atomic_write(path, body)
+        self.rebuild_index(name)
+
+        title = parse_frontmatter(body).get("title") or slug
+        lines = [
+            f"## [{self._today()}] write | {title}",
+            f"- Page: pages/{slug}.md",
+        ]
+        if allow_overwrite and exists:
+            lines.append("- Overwrite: forced")
+        self.append_log(name, "\n".join(lines) + "\n")
+
+        return {"domain": name, "slug": slug, "etag": self._etag(path)}
+
+    def ingest_raw(
+        self,
+        domain: str = "",
+        slug: str = "",
+        content: str = "",
+        source: str | None = None,
+        published: str | None = None,
+    ) -> dict:
+        """摄入一份原始素材（只写一次）。返回 `{domain, path}`。"""
+        name = self.resolve_domain(domain)
+        self._validate_slug(slug)
+        path = self._raw_path(name, slug)
+        if path.exists():
+            raise WikiError(f"原始素材已存在，不能覆盖：{name}/raw/{slug}.md")
+
+        if content.lstrip().startswith("---"):
+            # 调用方自带 frontmatter —— 原样存，source/published 忽略。
+            text = content
+        else:
+            frontmatter = "\n".join([
+                "---",
+                f"title: {yaml_scalar(slug)}",
+                f"source: {yaml_scalar(source or '')}",
+                f"published: {yaml_scalar(published or '')}",
+                f"ingested_at: {self._today()}",
+                "---",
+                "",
+            ])
+            text = frontmatter + content + "\n"
+
+        _atomic_write(path, text)
+        self.append_log(
+            name,
+            f"## [{self._today()}] ingest | {slug}\n- Raw: raw/{slug}.md\n",
+        )
+        return {"domain": name, "path": str(path)}
+
+    def ingest_pdf(
+        self,
+        domain: str = "",
+        slug: str = "",
+        path: str = "",
+        title: str | None = None,
+        published: str | None = None,
+    ) -> dict:
+        """把一个本地 PDF 摄入成带页锚的 raw 素材（只写一次）。"""
+        name = self.resolve_domain(domain)
+        self._validate_slug(slug)
+        target = self._raw_path(name, slug)
+        if target.exists():
+            raise WikiError(f"原始素材已存在，不能覆盖：{name}/raw/{slug}.md")
+
+        markdown, meta = build_raw_markdown(path, title=title, published=published)
+        _atomic_write(target, markdown)
+        self.append_log(
+            name,
+            f"## [{self._today()}] ingest | {slug}\n"
+            f"- Raw: raw/{slug}.md\n"
+            f"- Pages: {meta['pages']}\n",
+        )
+        return {
+            "domain": name,
+            "path": str(target),
+            "pages": meta["pages"],
+            "sha256": meta["sha256"],
+        }
+
+    def log_append(
+        self,
+        domain: str = "",
+        operation: str = "",
+        title: str = "",
+        extra_lines: list[str] | None = None,
+    ) -> dict:
+        """往操作日志追加一条语义记录。返回 `{domain, entry}`。"""
+        name = self.resolve_domain(domain)
+        if not operation:
+            raise WikiError("operation 不能为空")
+        lines = [f"## [{self._today()}] {operation} | {title}"]
+        for line in extra_lines or []:
+            lines.append(line)
+        entry = "\n".join(lines) + "\n"
+        self.append_log(name, entry)
+        return {"domain": name, "entry": entry}
