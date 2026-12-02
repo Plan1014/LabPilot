@@ -1,11 +1,16 @@
 {
   "mcpServers": {
     "knowledge": {
-      "command": "${CLAUDE_PROJECT_DIR:-.}/.venv/Scripts/python.exe",
-      "args": ["-m", "knowledge_server.server", "--root", "knowledge"],
-      "env": {
-        "PYTHONPATH": "${CLAUDE_PROJECT_DIR:-.}"
-      }
+      "command": "uv",
+      "args": [
+        "run",
+        "--no-sync",
+        "python",
+        "-c",
+        "import os,sys,pathlib;d=pathlib.Path(os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd());d=next((p for p in (d,*d.parents) if (p/'.mcp.json').is_file()),d);os.environ['KNOWLEDGE_PROJECT_ROOT']=str(d);sys.path.insert(0,str(d));from knowledge_server.server import main;main()",
+        "--root",
+        "knowledge"
+      ]
     }
   }
 }
