@@ -26,6 +26,12 @@ SERVER_NAME = "knowledge"
 # 靠 cwd 定位库，从别的目录启动就会指向另一个（可能不存在的）库。
 PROJECT_DIR_ENV = "CLAUDE_PROJECT_DIR"
 
+# 但实测（`claude mcp list`，会话从 src/ 启动）：Claude Code 注入的
+# CLAUDE_PROJECT_DIR 是**会话 cwd**，不是仓库根。所以启动引导会自己往上找
+# `.mcp.json`（Claude Code 认的项目根，仓库根与它同目录），把结果写进这个
+# 变量 —— 它的优先级高于 CLAUDE_PROJECT_DIR。
+PROJECT_ROOT_ENV = "KNOWLEDGE_PROJECT_ROOT"
+
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False,
                             idempotent_hint=True, open_world_hint=False)
 WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=True,
@@ -124,16 +130,23 @@ def build_server(roots: list[Path]) -> MCPServer:
 def resolve_root(raw: str, base: Path | None = None) -> Path:
     """把 `--root` 解析成绝对路径。
 
-    绝对路径原样用；相对路径按 `base` 解析 —— base 默认取环境变量
-    `CLAUDE_PROJECT_DIR`（Claude Code 拉起 server 时保证注入），没有就退回
-    进程 cwd。**不靠 cwd 定位库**：换个目录启动，接上的就是另一个库了。
+    绝对路径原样用；相对路径按 `base` 解析 —— base 默认依次取环境变量
+    `KNOWLEDGE_PROJECT_ROOT`（启动引导认出的项目根）、`CLAUDE_PROJECT_DIR`
+    （Claude Code 拉起 server 时注入，但它是**会话 cwd**，未必是仓库根），
+    都没有就退回进程 cwd。**不靠 cwd 定位库**：换个目录启动，接上的就是
+    另一个库了。
     """
     p = Path(raw).expanduser()
     if p.is_absolute():
         return p.resolve()
     if base is None:
-        env = os.environ.get(PROJECT_DIR_ENV)
-        base = Path(env) if env else Path.cwd()
+        for var in (PROJECT_ROOT_ENV, PROJECT_DIR_ENV):
+            env = os.environ.get(var)
+            if env:
+                base = Path(env)
+                break
+        else:
+            base = Path.cwd()
     return (base / p).resolve()
 
 
